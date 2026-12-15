@@ -18,7 +18,11 @@ from flask_cors import CORS
 
 
 BASE_DIR = Path(__file__).resolve().parent
-MODEL_PATH = BASE_DIR / "best_house_price_model.pkl"
+
+# On Vercel (and most serverless platforms) the project folder is read-only.
+# Only /tmp is writable, so the model is extracted there.
+MODEL_DIR = Path(os.getenv("MODEL_DIR", "/tmp"))
+MODEL_PATH = MODEL_DIR / "best_house_price_model.pkl"
 MODEL_ARCHIVE_PATH = BASE_DIR / "best_house_price_model.pkl.zip"
 MODEL_ARCHIVE_MEMBER = "best_house_price_model.pkl"
 
@@ -38,6 +42,13 @@ NUMERIC_FEATURES = {
 }
 
 
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger("house-price-api")
+
+
 def ensure_model_file() -> None:
     """Extract the model from its compressed archive when needed.
 
@@ -47,13 +58,18 @@ def ensure_model_file() -> None:
     if MODEL_PATH.is_file():
         return
 
+    # Allow a plain (already extracted) model next to the code as a fallback.
+    local_model = BASE_DIR / MODEL_ARCHIVE_MEMBER
+    if local_model.is_file():
+        return
+
     if not MODEL_ARCHIVE_PATH.is_file():
         raise FileNotFoundError(
             "The trained model is missing. Expected either "
-            f"'{MODEL_PATH.name}' or '{MODEL_ARCHIVE_PATH.name}' in {BASE_DIR}."
+            f"'{local_model.name}' or '{MODEL_ARCHIVE_PATH.name}' in {BASE_DIR}."
         )
 
-    BASE_DIR.mkdir(parents=True, exist_ok=True)
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
     try:
         with zipfile.ZipFile(MODEL_ARCHIVE_PATH, "r") as archive:
             try:
@@ -76,25 +92,29 @@ def ensure_model_file() -> None:
         raise RuntimeError(f"Could not extract the trained model: {exc}") from exc
 
 
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
-logger = logging.getLogger("house-price-api")
+def resolve_model_path() -> Path:
+    """Return the path of the model file that should be loaded."""
+    if MODEL_PATH.is_file():
+        return MODEL_PATH
+    return BASE_DIR / MODEL_ARCHIVE_MEMBER
 
+
+# A different scikit-learn version may still load the pickle, so only warn.
 if sklearn.__version__ != EXPECTED_SKLEARN_VERSION:
-    raise RuntimeError(
-        f"This model requires scikit-learn {EXPECTED_SKLEARN_VERSION}; "
-        f"the current environment has {sklearn.__version__}. "
-        "Install Backend/requirements.txt before starting the API."
+    logger.warning(
+        "Expected scikit-learn %s but found %s. Loading may fail or predictions "
+        "may differ; install Backend/requirements.txt to match.",
+        EXPECTED_SKLEARN_VERSION,
+        sklearn.__version__,
     )
 
 ensure_model_file()
 
 try:
     # mmap_mode='r' can reduce memory use for arrays in compatible joblib files.
-    model = joblib.load(MODEL_PATH, mmap_mode="r")
+    model = joblib.load(resolve_model_path(), mmap_mode="r")
 except Exception as exc:  # fail fast so the hosting platform reports a clear startup error
+    logger.exception("Model loading failed")
     raise RuntimeError(
         "Could not load the saved model. Install the versions in Backend/requirements.txt "
         "and confirm that best_house_price_model.pkl is the original trained model."
@@ -107,8 +127,8 @@ if not FEATURES:
         "The Backend model file may not be the expected trained Pipeline."
     )
 
-missing_numeric_definitions = set(FEATURES).intersection(NUMERIC_FEATURES)
-if not missing_numeric_definitions:
+matched_numeric_features = set(FEATURES).intersection(NUMERIC_FEATURES)
+if not matched_numeric_features:
     logger.warning("No numeric fields matched the predefined numeric feature list.")
 
 app = Flask(__name__)
