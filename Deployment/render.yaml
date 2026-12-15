@@ -1,0 +1,36 @@
+services:
+  # Flask API: installs Python packages from Backend/requirements.txt.
+  - type: web
+    name: house-price-prediction-api
+    runtime: python
+    plan: free
+    region: frankfurt
+    rootDir: Backend
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.14"
+      - key: FRONTEND_ORIGINS
+        value: "*"
+
+  # React/Vite frontend: built as a static site (uses package.json/package-lock.json).
+  - type: web
+    name: house-price-prediction-frontend
+    runtime: static
+    plan: free
+    region: frankfurt
+    rootDir: Frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: dist
+    envVars:
+      - key: VITE_API_URL
+        fromService:
+          type: web
+          name: house-price-prediction-api
+          envVarKey: RENDER_EXTERNAL_URL
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
