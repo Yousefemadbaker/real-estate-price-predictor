@@ -6,7 +6,7 @@ import logging
 import math
 import os
 import shutil
-import zipfile
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -19,15 +19,16 @@ from flask_cors import CORS
 
 BASE_DIR = Path(__file__).resolve().parent
 
-# On Vercel (and most serverless platforms) the project folder is read-only.
-# Only /tmp is writable, so the model is extracted there.
+# On Vercel only /tmp is writable, so the model is downloaded there.
 MODEL_DIR = Path(os.getenv("MODEL_DIR", "/tmp"))
-MODEL_PATH = MODEL_DIR / "best_house_price_model.pkl"
-MODEL_ARCHIVE_PATH = BASE_DIR / "best_house_price_model.pkl.zip"
-MODEL_ARCHIVE_MEMBER = "best_house_price_model.pkl"
+MODEL_FILENAME = "best_house_price_model.pkl"
+MODEL_PATH = MODEL_DIR / MODEL_FILENAME
 
-# The submitted model was trained/saved with scikit-learn 1.9.1.
-# requirements.txt pins that exact version to avoid pickle compatibility issues.
+MODEL_URL = os.getenv(
+    "MODEL_URL",
+    "https://huggingface.co/Yousefemadbakr/real-estate-price-mode/resolve/main/best_house_price_model.pkl",
+)
+
 EXPECTED_SKLEARN_VERSION = "1.9.1"
 
 NUMERIC_FEATURES = {
@@ -50,56 +51,37 @@ logger = logging.getLogger("house-price-api")
 
 
 def ensure_model_file() -> None:
-    """Extract the model from its compressed archive when needed.
-
-    The compressed archive keeps the model below GitHub's ordinary 100 MB
-    single-file limit. Extraction is streamed to avoid loading 188 MB into RAM.
-    """
+    """Download the model from Hugging Face into /tmp if it is not there yet."""
     if MODEL_PATH.is_file():
         return
 
-    # Allow a plain (already extracted) model next to the code as a fallback.
-    local_model = BASE_DIR / MODEL_ARCHIVE_MEMBER
-    if local_model.is_file():
+    # Fallback: a plain model file next to the code (useful for local runs).
+    if (BASE_DIR / MODEL_FILENAME).is_file():
         return
 
-    if not MODEL_ARCHIVE_PATH.is_file():
-        raise FileNotFoundError(
-            "The trained model is missing. Expected either "
-            f"'{local_model.name}' or '{MODEL_ARCHIVE_PATH.name}' in {BASE_DIR}."
-        )
-
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    temporary_path = MODEL_PATH.with_suffix(MODEL_PATH.suffix + ".tmp")
+
+    logger.info("Downloading model from %s", MODEL_URL)
     try:
-        with zipfile.ZipFile(MODEL_ARCHIVE_PATH, "r") as archive:
-            try:
-                source_info = archive.getinfo(MODEL_ARCHIVE_MEMBER)
-            except KeyError as exc:
-                raise RuntimeError(
-                    f"'{MODEL_ARCHIVE_MEMBER}' was not found inside "
-                    f"'{MODEL_ARCHIVE_PATH.name}'."
-                ) from exc
+        request_obj = urllib.request.Request(MODEL_URL, headers={"User-Agent": "house-price-api"})
+        with urllib.request.urlopen(request_obj, timeout=120) as source, temporary_path.open("wb") as target:
+            shutil.copyfileobj(source, target, length=1024 * 1024)
+        temporary_path.replace(MODEL_PATH)
+    except Exception as exc:
+        temporary_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Could not download the trained model: {exc}") from exc
 
-            # Avoid path traversal and extract only the expected model file.
-            if Path(source_info.filename).name != MODEL_ARCHIVE_MEMBER:
-                raise RuntimeError("Unexpected model archive member name.")
-
-            temporary_path = MODEL_PATH.with_suffix(MODEL_PATH.suffix + ".tmp")
-            with archive.open(source_info, "r") as source, temporary_path.open("wb") as target:
-                shutil.copyfileobj(source, target, length=1024 * 1024)
-            temporary_path.replace(MODEL_PATH)
-    except (zipfile.BadZipFile, OSError) as exc:
-        raise RuntimeError(f"Could not extract the trained model: {exc}") from exc
+    logger.info("Model downloaded (%.1f MB)", MODEL_PATH.stat().st_size / 1024 / 1024)
 
 
 def resolve_model_path() -> Path:
     """Return the path of the model file that should be loaded."""
     if MODEL_PATH.is_file():
         return MODEL_PATH
-    return BASE_DIR / MODEL_ARCHIVE_MEMBER
+    return BASE_DIR / MODEL_FILENAME
 
 
-# A different scikit-learn version may still load the pickle, so only warn.
 if sklearn.__version__ != EXPECTED_SKLEARN_VERSION:
     logger.warning(
         "Expected scikit-learn %s but found %s. Loading may fail or predictions "
@@ -111,9 +93,8 @@ if sklearn.__version__ != EXPECTED_SKLEARN_VERSION:
 ensure_model_file()
 
 try:
-    # mmap_mode='r' can reduce memory use for arrays in compatible joblib files.
     model = joblib.load(resolve_model_path(), mmap_mode="r")
-except Exception as exc:  # fail fast so the hosting platform reports a clear startup error
+except Exception as exc:
     logger.exception("Model loading failed")
     raise RuntimeError(
         "Could not load the saved model. Install the versions in Backend/requirements.txt "
@@ -134,8 +115,6 @@ if not matched_numeric_features:
 app = Flask(__name__)
 app.config["JSON_SORT_KEYS"] = False
 
-# For a public prediction API that does not use cookies/authentication, '*' is
-# acceptable for a student demo. It can be restricted to the frontend URL later.
 origins_setting = os.getenv("FRONTEND_ORIGINS", "*").strip()
 allowed_origins: str | list[str]
 if not origins_setting or origins_setting == "*":
