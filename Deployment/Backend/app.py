@@ -1,5 +1,6 @@
 """Flask API for the House Price Prediction project."""
 
+
 from __future__ import annotations
 
 import logging
